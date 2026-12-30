@@ -1,0 +1,121 @@
+/// Prints a short inventory of the host: name, OS, CPUs, memory and temperature sensors.
+namespace inv
+
+pub const UNKNOWN: str = "unknown"
+const GIB: u64 = 1073741824
+
+/// One temperature sensor, in degrees Celsius.
+pub struct Temp {
+    label: str
+    celsius: f32
+    max: Option<f32>
+    critical: Option<f32>
+}
+
+/// Everything `inv` prints. Byte counts are raw bytes.
+pub struct Report {
+    hostname: Option<str>
+    name: Option<str>
+    os_version: Option<str>
+    kernel: Option<str>
+    logical_cpus: u64
+    physical_cores: Option<u64>
+    total_memory: u64
+    used_memory: u64
+    total_swap: u64
+    used_swap: u64
+    temps: Vec<Temp>
+}
+
+pub fn or_unknown(value: Option<str>) -> str {
+    value.clone() ?? UNKNOWN
+}
+
+/// Formats a byte count as GiB with two decimal places, rounding half up.
+pub fn format_bytes(bytes: u64) -> str {
+    let whole = bytes / GIB
+    let frac = (bytes % GIB * 100 + GIB / 2) / GIB
+    if frac == 100 {
+        whole += 1
+        frac = 0
+    }
+    let pad = if frac < 10 { "0" } else { "" }
+    "$whole.$pad$frac GiB"
+}
+
+/// Formats a temperature the way Rust prints an `f32`: `21` rather than `21.0`.
+pub fn format_celsius(c: f32) -> str {
+    if c == c.trunc() && c > -1000000.0 && c < 1000000.0 {
+        "${c.to_i64()}"
+    } else {
+        "$c"
+    }
+}
+
+pub fn render_temp(t: Temp) -> str {
+    let max = if t.max is .Some(m) { "${format_celsius(m)}°C" } else { UNKNOWN }
+    let critical = if t.critical is .Some(c) { "${format_celsius(c)}°C" } else { UNKNOWN }
+    "${t.label} temperature: ${format_celsius(t.celsius)}°C (max: $max / critical: $critical)"
+}
+
+pub fn render(r: Report) -> str {
+    let physical = if r.physical_cores is .Some(n) { "$n" } else { UNKNOWN }
+    let out = ""
+    out.push("system hostname: ${or_unknown(r.hostname)}\n")
+    out.push("system type: ${or_unknown(r.name)}\n")
+    out.push("system os: ${or_unknown(r.os_version)}\n")
+    out.push("system kernel: ${or_unknown(r.kernel)}\n")
+    out.push("logical CPUs: ${r.logical_cpus}\n")
+    out.push("physical cores: $physical\n")
+    out.push("total memory: ${format_bytes(r.total_memory)}\n")
+    out.push("used memory : ${format_bytes(r.used_memory)}\n")
+    out.push("total swap  : ${format_bytes(r.total_swap)}\n")
+    out.push("used swap   : ${format_bytes(r.used_swap)}\n")
+    if !r.temps.is_empty() {
+        out.push("temperatures:\n")
+        for t in r.temps {
+            out.push("  ${render_temp(t)}\n")
+        }
+    }
+    out
+}
+
+/// A report with nothing filled in, for hosts `inv` can't inspect.
+pub fn empty_report(logical_cpus: u64) -> Report {
+    Report {
+        hostname: .None
+        name: .None
+        os_version: .None
+        kernel: .None
+        logical_cpus
+        physical_cores: .None
+        total_memory: 0
+        used_memory: 0
+        total_swap: 0
+        used_swap: 0
+        temps: []
+    }
+}
+
+/// Writes `report` to stdout. A closed pipe (`inv | head`) is not an error.
+pub fn emit(report: Report) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(render(report)) catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => return 0,
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("inv: ${std.text.show(kind)}")
+            return 1
+        },
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let hostname = (try std.sys.Env.hostname()).ok()
+    let report = match std.os.target() {
+        .MacOs => provide { inv.darwin.Sys } { inv.darwin.collect() },
+        .Linux => provide { std.os.Libc } { inv.linux.collect(std.os.cpu_count()) },
+        _ => provide { std.os.Libc } { empty_report(std.os.cpu_count()) },
+    }
+    report.hostname = hostname
+    emit(report)
+}

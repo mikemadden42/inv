@@ -1,0 +1,16 @@
+Package {
+    name: "inv"
+    version: "0.1.0"
+    entry: "inv.main"
+    ffi: Ffi {
+        symbols: [
+            "sysctlbyname"
+            "mach_host_self"
+            "host_statistics64"
+            "dlsym"
+            "CF*"
+            "IOHID*"
+        ]
+        macos: Link { frameworks: ["CoreFoundation", "IOKit"] }
+    }
+}

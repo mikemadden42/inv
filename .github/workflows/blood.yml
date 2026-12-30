@@ -1,0 +1,57 @@
+name: blood
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "blood/**"
+      - ".github/workflows/blood.yml"
+  pull_request:
+    paths:
+      - "blood/**"
+      - ".github/workflows/blood.yml"
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or PR cancels the run in progress.
+concurrency:
+  group: blood-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS runs the sysctl/Mach/IOKit path, ubuntu the /proc and hwmon path.
+        # Blood's Windows support is experimental and inv reports nothing there.
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      BLOOD_VERSION: 0.0.27
+    defaults:
+      run:
+        working-directory: blood
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          case "$(uname -sm)" in
+            "Darwin arm64") host=macos-arm64 ;;
+            "Linux x86_64") host=linux-x86_64 ;;
+          esac
+          archive=blood-$BLOOD_VERSION-$host.tar.gz
+          url=https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION
+          mkdir "$RUNNER_TEMP/blood"
+          cd "$RUNNER_TEMP/blood"
+          curl -fsSLO "$url/$archive" -fsSLO "$url/SHA256SUMS.txt"
+          grep "  $archive\$" SHA256SUMS.txt | shasum -a 256 -c -
+          tar -xzf "$archive"
+          echo "$PWD" >> "$GITHUB_PATH"
+      - run: blood --version
+      - run: make check
+      - run: make test
+      - name: Show report
+        run: ./inv
