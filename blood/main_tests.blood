@@ -1,0 +1,81 @@
+namespace inv
+
+fn sample() -> Report {
+    Report {
+        hostname: .Some("box")
+        name: .Some("Darwin")
+        os_version: .None
+        kernel: .Some("25.3.0")
+        logical_cpus: 8
+        physical_cores: .Some(4)
+        total_memory: 25769803776
+        used_memory: 536870912
+        total_swap: 0
+        used_swap: 0
+        temps: [Temp { label: "PMU tdie1", celsius: 32.5, max: .Some(33.0), critical: .None }]
+    }
+}
+
+test "format_bytes zero" {
+    assert format_bytes(0) == "0.00 GiB"
+}
+
+test "format_bytes whole GiB" {
+    assert format_bytes(24 * 1024 * 1024 * 1024) == "24.00 GiB"
+}
+
+test "format_bytes fractional" {
+    assert format_bytes(1024 * 1024 * 512) == "0.50 GiB"
+    assert format_bytes(1024 * 1024 * 10) == "0.01 GiB"
+}
+
+test "format_bytes rounds up into the next GiB" {
+    assert format_bytes(GIB * 2 - 1) == "2.00 GiB"
+}
+
+test "or_unknown falls back" {
+    assert or_unknown(.None) == "unknown"
+    assert or_unknown(.Some("x")) == "x"
+}
+
+test "format_celsius drops a zero fraction" {
+    assert format_celsius(21.0) == "21"
+    assert format_celsius(0.0) == "0"
+    assert format_celsius(32.5) == "32.5"
+    assert format_celsius(-1.5) == "-1.5"
+}
+
+test "render writes every line" {
+    let text = render(sample())
+    assert text.starts_with("system hostname: box\n")
+    assert text.contains("system os: unknown\n")
+    assert text.contains("physical cores: 4\n")
+    assert text.contains("total memory: 24.00 GiB\n")
+    assert text.contains("used memory : 0.50 GiB\n")
+    assert text.ends_with("temperatures:\n  PMU tdie1 temperature: 32.5°C (max: 33°C / critical: unknown)\n")
+}
+
+test "render skips temperatures when there are none" {
+    let text = render(empty_report(2))
+    assert text.contains("logical CPUs: 2\nphysical cores: unknown\n")
+    assert !text.contains("temperatures")
+}
+
+test "emit writes the report" {
+    provide { std.sys.Stdio.Capture } {
+        assert emit(sample()) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("system hostname: box\n")
+    }
+}
+
+test "emit treats a closed pipe as success" {
+    provide { std.sys.Stdio.BrokenPipe } {
+        assert emit(sample()) == 0
+    }
+}
+
+test "emit fails when stdout is full" {
+    provide { std.sys.Stdio.Full } {
+        assert emit(sample()) == 1
+    }
+}

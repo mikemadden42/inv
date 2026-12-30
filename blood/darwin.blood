@@ -1,0 +1,226 @@
+/// macOS: `sysctl`, Mach VM statistics and the IOKit HID temperature sensors.
+namespace inv.darwin
+
+/// The C calls `inv` makes on macOS. CoreFoundation and IOKit objects cross as raw `u64`
+/// addresses; `0` is `NULL`.
+pub extern service Sys {
+    @target(os: "macos")
+    fn sysctlbyname(name: std.ffi.CStr, @ptr mut old: [u8], mut oldlen: std.ffi.CSize, @ptr new: Option<[u8]>, newlen: std.ffi.CSize) -> i32 = "sysctlbyname"
+    @target(os: "macos")
+    fn mach_host_self() -> u32 = "mach_host_self"
+    @target(os: "macos")
+    fn host_statistics64(host: u32, flavor: i32, @ptr mut info: [u32], mut count: u32) -> i32 = "host_statistics64"
+    @target(os: "macos")
+    fn dlsym(handle: i64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @target(os: "macos")
+    fn cf_string(alloc: u64, s: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString"
+    @target(os: "macos")
+    fn cf_number(alloc: u64, ty: i64, @ptr value: [i32]) -> u64 = "CFNumberCreate"
+    @target(os: "macos")
+    fn cf_dictionary(alloc: u64, @ptr keys: [u64], @ptr values: [u64], n: i64, key_callbacks: u64, value_callbacks: u64) -> u64 = "CFDictionaryCreate"
+    @target(os: "macos")
+    fn cf_release(obj: u64) = "CFRelease"
+    @target(os: "macos")
+    fn cf_array_count(arr: u64) -> i64 = "CFArrayGetCount"
+    @target(os: "macos")
+    fn cf_array_at(arr: u64, i: i64) -> u64 = "CFArrayGetValueAtIndex"
+    @target(os: "macos")
+    fn cf_type_id(obj: u64) -> u64 = "CFGetTypeID"
+    @target(os: "macos")
+    fn cf_string_type_id() -> u64 = "CFStringGetTypeID"
+    @target(os: "macos")
+    fn cf_string_get(s: u64, @ptr mut buf: [u8], len: i64, encoding: u32) -> u8 = "CFStringGetCString"
+    @target(os: "macos")
+    fn hid_client_create(alloc: u64) -> u64 = "IOHIDEventSystemClientCreate"
+    @target(os: "macos")
+    fn hid_client_set_matching(client: u64, matching: u64) -> i32 = "IOHIDEventSystemClientSetMatching"
+    @target(os: "macos")
+    fn hid_client_services(client: u64) -> u64 = "IOHIDEventSystemClientCopyServices"
+    @target(os: "macos")
+    fn hid_service_property(service: u64, key: u64) -> u64 = "IOHIDServiceClientCopyProperty"
+    @target(os: "macos")
+    fn hid_service_event(service: u64, ty: i64, options: i32, timestamp: i64) -> u64 = "IOHIDServiceClientCopyEvent"
+    @target(os: "macos")
+    fn hid_event_float(event: u64, field: i32) -> f64 = "IOHIDEventGetFloatValue"
+}
+
+const UTF8: u32 = 134217984
+const RTLD_DEFAULT: i64 = -2
+const CF_NUMBER_SINT32: i64 = 3
+const HID_PAGE_APPLE_VENDOR: i32 = 65280
+const HID_USAGE_TEMPERATURE_SENSOR: i32 = 5
+const HID_EVENT_TEMPERATURE: i64 = 15
+const HOST_VM_INFO64: i32 = 4
+const HOST_VM_INFO64_COUNT: u32 = 38
+
+/// Reads little-endian `bytes` (at most 8) as an unsigned integer.
+pub fn le_u64(bytes: [u8]) -> u64 {
+    let n: u64 = 0
+    let i = std.num.min(bytes.len(), 8)
+    while i > 0 {
+        i -= 1
+        n = n * 256 + bytes[i].to_u64()
+    }
+    n
+}
+
+/// `bytes` up to the first NUL, as UTF-8.
+pub fn c_text(bytes: [u8]) -> Option<str> {
+    let n: u64 = 0
+    while n < bytes.len() && bytes[n] != 0 { n += 1 }
+    let s = (try std.text.from_utf8_slice(bytes[0..n])).ok() ?? ""
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+/// The raw value of the `sysctl` called `name`, at most 256 bytes.
+fn sysctl(name: str) -> Option<Vec<u8>> needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    let len = std.ffi.CSize.from_u64(256)
+    let rc = provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => return .None }
+        Sys.sysctlbyname(cname, mut buf, mut len, .None, std.ffi.CSize.from_u64(0))
+    }
+    if rc != 0 { return .None }
+    .Some(buf.slice(0, len.to_u64()))
+}
+
+fn sysctl_text(name: str) -> Option<str> needs { Sys } {
+    let .Some(v) = sysctl(name) else { return .None }
+    c_text(v)
+}
+
+fn sysctl_u64(name: str) -> Option<u64> needs { Sys } {
+    let .Some(v) = sysctl(name) else { return .None }
+    if v.is_empty() { .None } else { .Some(le_u64(v)) }
+}
+
+/// Used RAM in bytes, as `sysinfo` counts it: (internal - purgeable + wired + compressed) pages.
+/// `stat` is a `vm_statistics64` read as 32-bit words.
+pub fn used_memory(stat: [u32], page_size: u64) -> u64 {
+    let wire = stat[3].to_u64()
+    let purgeable = stat[22].to_u64()
+    let compressor = stat[32].to_u64()
+    let internal = stat[35].to_u64()
+    let pages = if internal > purgeable { internal - purgeable } else { 0 }
+    (pages + wire + compressor) * page_size
+}
+
+fn vm_used(page_size: u64) -> u64 needs { Sys } {
+    let stat: Vec<u32> = Vec.filled(HOST_VM_INFO64_COUNT.to_u64(), 0)
+    let count = HOST_VM_INFO64_COUNT
+    if Sys.host_statistics64(Sys.mach_host_self(), HOST_VM_INFO64, mut stat, mut count) != 0 {
+        return 0
+    }
+    used_memory(stat, page_size)
+}
+
+fn cf_str(s: str) -> u64 needs { Sys } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => return 0 }
+        Sys.cf_string(0, c, UTF8)
+    }
+}
+
+fn symbol(s: str) -> u64 needs { Sys } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => return 0 }
+        Sys.dlsym(RTLD_DEFAULT, c)
+    }
+}
+
+fn release(obj: u64) needs { Sys } {
+    if obj != 0 { Sys.cf_release(obj) }
+}
+
+/// The text of a `CFString`, or `None` for `NULL` or any other kind of object.
+fn cf_text(obj: u64) -> Option<str> needs { Sys } {
+    if obj == 0 || Sys.cf_type_id(obj) != Sys.cf_string_type_id() { return .None }
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    if Sys.cf_string_get(obj, mut buf, 256, UTF8) == 0 { return .None }
+    c_text(buf)
+}
+
+/// Adds the reading `label`/`celsius` to `temps`, keeping only the first sensor of each name.
+/// Like `sysinfo`, the maximum starts at 0, so a sensor below zero reports a maximum of 0.
+pub fn add_reading(mut temps: Vec<inv.Temp>, move label: str, celsius: f32) {
+    for t in temps {
+        if t.label == label { return }
+    }
+    temps.push(inv.Temp { label, celsius, max: .Some(std.f32.max(celsius, 0.0)), critical: .None })
+}
+
+/// The Apple Silicon temperature sensors IOKit's HID event system lists.
+fn temperatures() -> Vec<inv.Temp> needs { Sys } {
+    let temps: Vec<inv.Temp> = []
+    let key_callbacks = symbol("kCFTypeDictionaryKeyCallBacks")
+    let value_callbacks = symbol("kCFTypeDictionaryValueCallBacks")
+    if key_callbacks == 0 || value_callbacks == 0 { return temps }
+
+    let usage_page_key = cf_str("PrimaryUsagePage")
+    let usage_key = cf_str("PrimaryUsage")
+    let page: Vec<i32> = [HID_PAGE_APPLE_VENDOR]
+    let usage: Vec<i32> = [HID_USAGE_TEMPERATURE_SENSOR]
+    let page_num = Sys.cf_number(0, CF_NUMBER_SINT32, page)
+    let usage_num = Sys.cf_number(0, CF_NUMBER_SINT32, usage)
+    let keys: Vec<u64> = [usage_page_key, usage_key]
+    let values: Vec<u64> = [page_num, usage_num]
+    let matching = Sys.cf_dictionary(0, keys, values, 2, key_callbacks, value_callbacks)
+    defer {
+        release(matching)
+        release(page_num)
+        release(usage_num)
+        release(usage_page_key)
+        release(usage_key)
+    }
+
+    let client = Sys.hid_client_create(0)
+    if client == 0 { return temps }
+    defer release(client)
+    let _ = Sys.hid_client_set_matching(client, matching)
+    let services = Sys.hid_client_services(client)
+    if services == 0 { return temps }
+    defer release(services)
+
+    let product_key = cf_str("Product")
+    defer release(product_key)
+    let count = Sys.cf_array_count(services)
+    for i in 0..count.to_u64() {
+        let service = Sys.cf_array_at(services, i.to_i64())
+        let product = Sys.hid_service_property(service, product_key)
+        let name = cf_text(product)
+        release(product)
+        let .Some(label) = name else { continue }
+        let event = Sys.hid_service_event(service, HID_EVENT_TEMPERATURE, 0, 0)
+        if event == 0 { continue }
+        let celsius = Sys.hid_event_float(event, (HID_EVENT_TEMPERATURE * 65536).to_i32())
+        release(event)
+        add_reading(mut temps, move label, celsius.to_f32())
+    }
+    temps
+}
+
+pub fn collect() -> inv.Report needs { Sys } {
+    let page_size = sysctl_u64("hw.pagesize") ?? 16384
+    let total_swap: u64 = 0
+    let used_swap: u64 = 0
+    // `struct xsw_usage { u64 total, avail, used; u32 pagesize; bool encrypted }`
+    if sysctl("vm.swapusage") is .Some(xs) {
+        if xs.len() >= 24 {
+            total_swap = le_u64(xs.slice(0, 8))
+            used_swap = le_u64(xs.slice(16, 24))
+        }
+    }
+    inv.Report {
+        hostname: .None
+        name: sysctl_text("kern.ostype")
+        os_version: sysctl_text("kern.osproductversion")
+        kernel: sysctl_text("kern.osrelease")
+        logical_cpus: sysctl_u64("hw.logicalcpu") ?? 1
+        physical_cores: sysctl_u64("hw.physicalcpu")
+        total_memory: sysctl_u64("hw.memsize") ?? 0
+        used_memory: vm_used(page_size)
+        total_swap
+        used_swap
+        temps: temperatures()
+    }
+}

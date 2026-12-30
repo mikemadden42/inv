@@ -1,0 +1,145 @@
+/// Linux: `/proc`, `/etc/os-release` and the `hwmon` temperature sensors in `/sys`.
+namespace inv.linux
+
+/// The value of `key` in an `os-release` file, without surrounding quotes.
+pub fn os_release_field(text: str, key: str) -> Option<str> {
+    let prefix = "$key="
+    for line in text.lines() {
+        if line.starts_with(prefix) {
+            let raw = line[prefix.len()..line.len()].trim()
+            let quoted = raw.len() >= 2 && (raw.starts_with("\"") && raw.ends_with("\"") || raw.starts_with("'") && raw.ends_with("'"))
+            let value = if quoted { raw[1..raw.len() - 1].clone() } else { raw.clone() }
+            return if value.is_empty() { .None } else { .Some(value) }
+        }
+    }
+    .None
+}
+
+/// The `key` line of `/proc/meminfo`, in bytes (the file counts in kB).
+pub fn meminfo_bytes(text: str, key: str) -> Option<u64> {
+    let prefix = "$key:"
+    for line in text.lines() {
+        if line.starts_with(prefix) {
+            let rest = line[prefix.len()..line.len()].trim()
+            let digits = if rest.ends_with(" kB") { rest[0..rest.len() - 3].trim() } else { rest }
+            let kb = std.num.parse_u64(digits) catch {
+                std.Malformed { .. } => return .None,
+                std.Overflow { .. } => return .None,
+            }
+            return .Some(kb * 1024)
+        }
+    }
+    .None
+}
+
+/// The value after the colon in a `/proc/cpuinfo` line such as `core id\t: 3`.
+fn cpuinfo_value(line: str) -> str {
+    let at = line.find(":") catch { NotFound { .. } => return "" }
+    line[at + 1..line.len()].trim()
+}
+
+/// Physical cores in `/proc/cpuinfo`: distinct (`physical id`, `core id`) pairs.
+pub fn physical_cores(text: str) -> Option<u64> {
+    let cores: Set<str> = Set.new()
+    let package = ""
+    for line in text.lines() {
+        if line.starts_with("physical id") {
+            package = cpuinfo_value(line)
+        } else if line.starts_with("core id") {
+            let _ = cores.insert("$package/${cpuinfo_value(line)}")
+        }
+    }
+    if cores.len() == 0 { .None } else { .Some(cores.len()) }
+}
+
+fn read_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    let t = text.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// A `tempN_*` reading in millidegrees, as degrees.
+fn read_celsius(path: str) -> Option<f32> needs { std.sys.Fs } {
+    let .Some(text) = read_trimmed(path) else { return .None }
+    let milli = std.num.parse_i64(text) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(milli.to_f32() / 1000.0)
+}
+
+/// The sensor number in a file name such as `temp3_input`, if it ends with `_input`.
+pub fn temp_input_id(file: str) -> Option<u64> {
+    if !file.starts_with("temp") || !file.ends_with("_input") { return .None }
+    let digits = file[4..file.len() - 6]
+    let id = std.num.parse_u64(digits) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(id)
+}
+
+/// The label `sysinfo` gives a hwmon sensor: chip name, then channel label or `tempN`, then
+/// device model when there is one.
+pub fn hwmon_label(name: str, id: u64, label: Option<str>, model: Option<str>) -> str {
+    let s = name.clone()
+    if label is .Some(l) { s.push(" $l") }
+    if model is .Some(m) {
+        s.push(" $m")
+    } else if label.is_none() {
+        s.push(" temp$id")
+    }
+    s
+}
+
+/// The sensors in every `/sys/class/hwmon/hwmonN` directory under `root`.
+pub fn temperatures(root: str) -> Vec<inv.Temp> needs { std.sys.Fs } {
+    let temps: Vec<inv.Temp> = []
+    let dirs = (try std.sys.Fs.list(root)).ok() ?? []
+    let names: Vec<str> = []
+    for d in dirs { names.push(d.name.clone()) }
+    names.sort()
+    for dir_name in names {
+        let dir = std.path.join(root, dir_name)
+        let chip = read_trimmed(std.path.join(dir, "name")) ?? ""
+        let model = read_trimmed(std.path.join(dir, "device/model"))
+        let files = (try std.sys.Fs.list(dir)).ok() ?? []
+        let ids: Vec<u64> = []
+        for f in files {
+            if temp_input_id(f.name) is .Some(id) { ids.push(id) }
+        }
+        ids.sort()
+        for id in ids {
+            let base = std.path.join(dir, "temp$id")
+            let .Some(celsius) = read_celsius("${base}_input") else { continue }
+            let label = hwmon_label(chip, id, read_trimmed("${base}_label"), model)
+            let highest = read_celsius("${base}_highest")
+            let max = if highest is .Some(h) { std.f32.max(h, celsius) } else { celsius }
+            temps.push(inv.Temp { label, celsius, max: .Some(max), critical: read_celsius("${base}_crit") })
+        }
+    }
+    temps
+}
+
+pub fn collect(logical_cpus: u64) -> inv.Report needs { std.sys.Fs } {
+    let os_release = read_trimmed("/etc/os-release") ?? read_trimmed("/usr/lib/os-release") ?? ""
+    let meminfo = read_trimmed("/proc/meminfo") ?? ""
+    let cpuinfo = read_trimmed("/proc/cpuinfo") ?? ""
+    let total_memory = meminfo_bytes(meminfo, "MemTotal") ?? 0
+    let available = meminfo_bytes(meminfo, "MemAvailable") ?? meminfo_bytes(meminfo, "MemFree") ?? 0
+    let total_swap = meminfo_bytes(meminfo, "SwapTotal") ?? 0
+    let free_swap = meminfo_bytes(meminfo, "SwapFree") ?? 0
+    inv.Report {
+        hostname: .None
+        name: os_release_field(os_release, "NAME")
+        os_version: os_release_field(os_release, "VERSION_ID")
+        kernel: read_trimmed("/proc/sys/kernel/osrelease")
+        logical_cpus
+        physical_cores: physical_cores(cpuinfo)
+        total_memory
+        used_memory: if total_memory > available { total_memory - available } else { 0 }
+        total_swap
+        used_swap: if total_swap > free_swap { total_swap - free_swap } else { 0 }
+        temps: temperatures("/sys/class/hwmon")
+    }
+}

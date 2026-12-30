@@ -1,0 +1,45 @@
+namespace inv.darwin
+
+test "le_u64 reads little-endian" {
+    let b: Vec<u8> = [0, 64, 0, 0]
+    assert le_u64(b) == 16384
+    let empty: Vec<u8> = []
+    assert le_u64(empty) == 0
+}
+
+test "c_text stops at NUL" {
+    let b: Vec<u8> = ['2', '5', '.', '3', 0, 'x']
+    assert c_text(b) == .Some("25.3")
+    let nul: Vec<u8> = [0]
+    assert c_text(nul).is_none()
+}
+
+test "used_memory counts internal, wired and compressed pages" {
+    let stat: Vec<u32> = Vec.filled(38, 0)
+    stat[3] = 10
+    stat[22] = 5
+    stat[32] = 2
+    stat[35] = 20
+    assert used_memory(stat, 4096) == 27 * 4096
+}
+
+test "add_reading keeps the first sensor of a name and clamps max at zero" {
+    let temps: Vec<inv.Temp> = []
+    add_reading(mut temps, "a", 30.0)
+    add_reading(mut temps, "a", 40.0)
+    add_reading(mut temps, "b", -2.0)
+    assert temps.len() == 2
+    assert temps[0].celsius == 30.0
+    assert temps[1].max == .Some(0.0)
+}
+
+@target(os: "macos")
+test "collect reads this Mac" {
+    provide { Sys } {
+        let r = collect()
+        assert r.name == .Some("Darwin")
+        assert r.logical_cpus > 0
+        assert r.total_memory > 0
+        assert r.used_memory <= r.total_memory
+    }
+}

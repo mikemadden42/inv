@@ -1,0 +1,60 @@
+namespace inv.linux
+
+test "os_release_field strips quotes" {
+    let text = "NAME=\"Ubuntu\"\nVERSION_ID='24.04'\nID=ubuntu\nEMPTY=\n"
+    assert os_release_field(text, "NAME") == .Some("Ubuntu")
+    assert os_release_field(text, "VERSION_ID") == .Some("24.04")
+    assert os_release_field(text, "ID") == .Some("ubuntu")
+    assert os_release_field(text, "EMPTY").is_none()
+    assert os_release_field(text, "MISSING").is_none()
+}
+
+test "meminfo_bytes converts kB" {
+    let text = "MemTotal:       16303428 kB\nMemAvailable:    8000000 kB\nHugePages_Total:       0\n"
+    assert meminfo_bytes(text, "MemTotal") == .Some(16303428 * 1024)
+    assert meminfo_bytes(text, "MemAvailable") == .Some(8000000 * 1024)
+    assert meminfo_bytes(text, "HugePages_Total") == .Some(0)
+    assert meminfo_bytes(text, "Mem").is_none()
+}
+
+test "physical_cores counts distinct package and core pairs" {
+    let text = "processor\t: 0\nphysical id\t: 0\ncore id\t\t: 0\n\nprocessor\t: 1\nphysical id\t: 0\ncore id\t\t: 0\n\nprocessor\t: 2\nphysical id\t: 1\ncore id\t\t: 0\n"
+    assert physical_cores(text) == .Some(2)
+    assert physical_cores("processor\t: 0\n").is_none()
+}
+
+test "temp_input_id parses tempN_input" {
+    assert temp_input_id("temp12_input") == .Some(12)
+    assert temp_input_id("temp1_label").is_none()
+    assert temp_input_id("in0_input").is_none()
+}
+
+test "hwmon_label follows sysinfo" {
+    assert hwmon_label("coretemp", 1, .None, .None) == "coretemp temp1"
+    assert hwmon_label("coretemp", 1, .Some("Core 0"), .None) == "coretemp Core 0"
+    assert hwmon_label("nvme", 1, .None, .Some("Samsung")) == "nvme Samsung"
+    assert hwmon_label("nvme", 1, .Some("Composite"), .Some("Samsung")) == "nvme Composite Samsung"
+}
+
+test "temperatures reads hwmon directories" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/hw/hwmon0")?
+        std.sys.write_text("/hw/hwmon0/name", "test_name\n")?
+        std.sys.write_text("/hw/hwmon0/temp1_input", "1234\n")?
+        std.sys.write_text("/hw/hwmon0/temp2_input", "45000\n")?
+        std.sys.write_text("/hw/hwmon0/temp2_label", "Core 1\n")?
+        std.sys.write_text("/hw/hwmon0/temp2_crit", "100000\n")?
+        let temps = temperatures("/hw")
+        assert temps.len() == 2
+        assert temps[0].label == "test_name temp1"
+        assert temps[0].celsius == 1.234
+        assert temps[1].label == "test_name Core 1"
+        assert temps[1].critical == .Some(100.0)
+    }
+}
+
+test "temperatures with no hwmon is empty" {
+    provide { std.sys.MemFs } {
+        assert temperatures("/nope").is_empty()
+    }
+}
